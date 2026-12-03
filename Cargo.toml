@@ -1,6 +1,6 @@
 [package]
 name = "board"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2024"
 description = "Edit a project board markdown file by verb: next, add, section, section-intro, close, edit, move, ask, asked, commit, check, remap, items, append, hook"
 license = "MIT OR Apache-2.0"
