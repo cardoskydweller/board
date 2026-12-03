@@ -2,6 +2,10 @@
 
 What changed in each version, and why.
 
+## 0.15.1 — 2026-12-03
+
+The code is the same as 0.15.0. This is the first release whose binaries come only from the public release workflow, with an attestation for each file.
+
 ## 0.15.0 — 2026-12-02
 
 **New: open source.** `board` is now public under the licence MIT OR Apache-2.0. Two verbs change: `init` and `ask`. Every other verb does what it did in 0.14.0.
