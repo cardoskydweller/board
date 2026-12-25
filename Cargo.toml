@@ -1,12 +1,14 @@
 [package]
 name = "board"
-version = "0.15.1"
+version = "0.16.0"
 edition = "2024"
 description = "Edit a project board markdown file by verb: next, add, section, section-intro, close, edit, move, ask, asked, commit, check, remap, items, append, hook"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cardoskydweller/board"
 
 [dependencies]
+toolcrates-escape = { git = "https://github.com/cardoskydweller/toolcrates", tag = "v0.4.0" }
+toolmanifest = { git = "https://github.com/cardoskydweller/toolmanifest", tag = "v0.4.0", default-features = false }
 
 # What `toolship mirror` publishes to the public repo; every other path (docs/, the private replay test and its
 # fixtures) stays in this private workspace. Paths are literal: a new file stays private until it is listed.

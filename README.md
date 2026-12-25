@@ -1,5 +1,5 @@
 # board
-<!-- tool: scope=any | when=the moment an item on a project's docs/board.md opens or closes, or a task finishes: edit the board by verb instead of a heredoc, then commit it; after a history rewrite, remap the commit hashes it cites; as Claude Code's PreToolUse hook on Edit, Write, MultiEdit and NotebookEdit, to refuse a hand edit of a board | run=board add "<text>" --source "<src>" --section <heading>; board close "<lead>" [--why "<why>"]; board edit "<lead>" --replace "<old>" --with "<new>" [--beside <file>]; board resume --replace "<old>" --with "<new>" (one phrase of the Resume-here block); board next "<task>" --command "<cmd>"; board commit [--beside <file>]; an edit in another session's repo: add --commit (refuses a dirty board); board items "<heading>" [--count|--json] [--file <board>] (a section's items, numbered; --json adds each item's file line and raw lines); board move "<lead>" --section "<h>" (an item's lines, untouched, to the end of another section); board section-intro "Board" --as "<text>" (the opening paragraph); board items "<h>" | awk -F'\t' '{print $1 "\t<mark>"}' | board append --section "<h>" --stdin [--commit]; regesta deferred --plans <p> --open | board add --stdin --section "<heading>" --prefix "(<plan> deferral {n})" --source "<…{n}…>"; board check [--repo "<words>=<owner/repo>"]... (a PR of another repo; "merged into dev", "not in qa" tested against the PR's merge) [--wishlist <file>]; after a git filter-repo rewrite: board remap --commit-map .git/filter-repo/commit-map; a new board: board init [--title "<t>"] [--section "<h>"]...; a new section: board section "<heading>" --after "<lead>"; the hook (Claude Code settings, payload on stdin; exit 2 refuses an Edit or Write of docs/board.md): board hook; a deliberate hand edit: BOARD_HOOK_OFF=1 in the environment of Claude Code -->
+<!-- tool: scope=any | when=the moment an item on a project's docs/board.md opens or closes, or a task finishes: edit the board by verb instead of a heredoc, then commit it; after a history rewrite, remap the commit hashes it cites; as Claude Code's PreToolUse hook on Edit, Write, MultiEdit and NotebookEdit, to refuse a hand edit of a board | run=board add "<text>" --source "<src>" --section <heading>; board close "<lead>" [--why "<why>"]; board edit "<lead>" --replace "<old>" --with "<new>" [--beside <file>]; board resume --replace "<old>" --with "<new>" (one phrase of the Resume-here block); board resume --prepend|--append "<text>" (add to the block, keep the old text); board check --at "<lead>"... (only the items you just edited) or --flagged; board next "<task>" --command "<cmd>"; board commit [--beside <file>]; an edit in another session's repo: add --commit (refuses a dirty board); board items "<heading>" [--count|--json] [--file <board>] (a section's items, numbered; --json adds each item's file line and raw lines); board move "<lead>" --section "<h>" (an item's lines, untouched, to the end of another section); board section-intro "Board" --as "<text>" (the opening paragraph); board items "<h>" | awk -F'\t' '{print $1 "\t<mark>"}' | board append --section "<h>" --stdin [--commit]; regesta deferred --plans <p> --open | board add --stdin --section "<heading>" --prefix "(<plan> deferral {n})" --source "<…{n}…>"; board check [--repo "<words>=<owner/repo>"]... (a PR of another repo; "merged into dev", "not in qa" tested against the PR's merge) [--wishlist <file>]; after a git filter-repo rewrite: board remap --commit-map .git/filter-repo/commit-map; a new board: board init [--title "<t>"] [--section "<h>"]...; a new section: board section "<heading>" --after "<lead>"; the hook (Claude Code settings, payload on stdin; exit 2 refuses an Edit or Write of docs/board.md): board hook; a deliberate hand edit: BOARD_HOOK_OFF=1 in the environment of Claude Code -->
 
 This tool edits a project board by verb. The board is `docs/board.md` in a repo, or a `board.md` in a folder outside git.
 The tool prints which file it edited. It replaces the `python3 - <<EOF … assert t.count(old) == 1;
@@ -7,7 +7,8 @@ t.replace(old, new) …` heredocs. Each of those heredocs began with a read, to 
 
     board init [--title "<project>"] [--section "<heading>"]...   a new docs/board.md: Now, Open, then each --section, empty; refuses if one exists
     board next "<task>" --command "<first command>" [--note "<what closed>"] [--since "<when>"] [--at "<lead>"]
-    board resume "<new Resume-here text>" [--since "<when>"] [--at "<lead>"]
+    board resume "<new Resume-here text>" [--since "<when>"] [--at "<lead>"] [--replace-all]
+    board resume (--prepend | --append) "<text>" [--since "<when>"] [--at "<lead>"]
     board resume --replace "<old>" --with "<new>" [--replace … --with …] [--at "<lead>"]
     board add "<text>" --source "<task/review>" (--section <heading> [--first] | --before <lead> | --after <lead>) [--group]
     board add --stdin --source "<…{n}…>" [--prefix "(<plan> deferral {n})"] [--skip "<lead>"] (--section <heading> | …)
@@ -23,7 +24,7 @@ t.replace(old, new) …` heredocs. Each of those heredocs began with a read, to 
     board asked <number|lead|question id> --ruling N [--answer "<…>"] [--how "<phrase>"] [--title "<struck text>"]
     board commit [-m "<message>"]                   the board (and each --beside file); trailer from $BOARD_TRAILER or git config board.trailer; refuses outside git
     board where                                     which board would be edited, and its tree's state
-    board check [--json] [--repo <words>=<owner/repo>]...
+    board check [--at "<lead>"]... [--flagged] [--json] [--repo <words>=<owner/repo>]...
                                                     each open item's shas, #PRs and branches against git and gh
     board check --wishlist <file> [--repos <dir>]   each entry not marked BUILT: its tool repo's commits since its date
     board hook                                      Claude Code PreToolUse hook: refuses a hand edit of a board
@@ -37,7 +38,8 @@ prints a unified diff and writes nothing.
 `add`, `edit`, `close`, `move`, `next`, `resume`, `section`, `section-intro` and `append` take `--commit [-m "<message>"]`
 (0.11.0; `move` 0.13.0). The verb edits, then commits as `board commit` does. Use it for an edit in another session's repo.
 
-Exit 0 means done. Exit 1 means refused or nothing to commit. Exit 2 means wrong usage. The tool is in Rust and has no dependencies.
+Exit 0 means done. Exit 1 means refused or nothing to commit. Exit 2 means wrong usage. The tool is in Rust. It has
+two dependencies (see "Extending").
 
 ## What it decides, and how
 
@@ -99,6 +101,15 @@ trigger section. There is no code or configuration for each project.
   - The tool refuses two Resume-here blocks. It also refuses a next sentence without a label ("Next is Task 19 (…)").
     A new sentence would leave the old one stale.
 - **resume.** The tool replaces everything after the `**Resume here (…):**` label (a full rewrite at a phase boundary).
+  - The tool refuses a full rewrite that drops more than half of the words of the old block (0.16.0). The message
+    gives the number of dropped words and the number of characters in those words. Pass `--replace-all` to rewrite the
+    block.
+  - The new text keeps a word when it holds that word, one time for each time. Case, punctuation and marks (`**`, backticks)
+    do not count.
+  - A full rewrite can always drop the text that `init` writes ("The board is new.").
+  - `--prepend "<text>"` puts the text directly after the label, before the old text. `--append "<text>"` puts it
+    after the old text, as `edit --append` does. Both keep every old word. `--since` works with both.
+  - If the text of `--prepend` ends in a list, the old text follows the last list item on the same line.
   - A board can have a `## Resume here` heading with a plain paragraph under it, and no labelled block (0.6.0). Then
     `resume` replaces that paragraph, as `section-intro "Resume here" --as` does. That block has no label, so `--since`
     is refused.
@@ -254,10 +265,22 @@ trigger section. There is no code or configuration for each project.
 
   Then it flags words that the facts contradict, as `! says "…" but …`:
   - "OPEN", "awaiting", "waiting for review", "not merged" or "unmerged" with a merged pull request.
-  - "not in" or "not on" with a sha on the default branch (`origin/HEAD`) or a merged pull request.
+  - "not in" or "not on" with a sha on the default branch (`origin/HEAD`) or a merged pull request. A branch name must
+    follow (0.16.0): `dev`, `qa`, `preprod`, `master`, `main`, `origin`, `origin/…`, a branch with one of the prefixes
+    above, or the default branch. The name can follow a quote mark or `[`, and `dev/qa` also counts. So "not in the
+    ask" and "not yet in production" give no flag.
   - "not pushed" or "unpushed" with the branch or a sha on origin.
 
   A flag is a hint. A person reads the item and decides. The facts are as of the last `git fetch`; the tool does not fetch.
+
+- **check --at and --flagged** (0.16.0). `--at "<lead>"` (repeatable) checks only the open items that start with the
+  lead. The tool asks git and gh about these items only. It refuses a lead that names no open item, or more than one,
+  before it asks. A named item with no sha, pull request or branch prints `names no sha, #PR or branch`.
+  - `--flagged` prints only the items that have a `!` line. The first line still counts all the items.
+  - You can use the two together. They do not apply with `--wishlist`.
+- **Hidden characters** (0.16.0). Board text, git and gh answers and paths can hold characters that drive a terminal
+  or hide text. The tool writes each one as a visible escape (`\u{1b}`). In JSON output it writes `\u001b`, so the
+  JSON still gives the same value.
 - **check, session files** (0.13.1). A token is a session id, not a sha, when two things hold. The commit is not in
   this clone. A name starts with the token: a Claude Code transcript (`~/.claude/projects/*/<token>*.jsonl`) or a
   Copilot session folder (`~/.copilot/session-state/<token>*`). A commit of this clone stays a sha, also when a session
@@ -340,8 +363,7 @@ trigger section. There is no code or configuration for each project.
     of a worktree) above the path. It makes no network call. One call took about 4 ms with the process start
     included (100 calls in 0.4 s, release build).
   - **Parse the payload, do not search it.** The text of an edit can quote `"file_path":"…/docs/board.md"`. A search for
-    the key would stop an edit of another file, or let one through. The hook has its own small JSON reader, because
-    the tool has no dependencies.
+    the key would stop an edit of another file, or let one through. The hook has its own small JSON reader.
   - **The opt-out is an environment variable.** `BOARD_HOOK_OFF=1` in the environment of the hook lets every edit
     through. Only the value `1` counts: an empty value or `0` is not an opt-out. The hook runs in the environment of
     Claude Code, so the variable must be set before Claude Code starts. An Edit or Write call cannot carry an
@@ -415,8 +437,16 @@ Then check the install:
 This section lists what the tool already handles. Read it before you change the tool. Then you extend the tool and
 do not work around it.
 
-The tool has no dependencies. A verb is a function from the text of a board to the new text. It lives in
-`src/verbs.rs`. `src/main.rs` holds the files, git and the record of each edit.
+A verb is a function from the text of a board to the new text. It lives in `src/verbs.rs`. `src/main.rs` holds the
+files, git and the record of each edit.
+
+The tool has two dependencies. Each cost is from `cargo tree -e normal` (2026-12-25):
+
+- `toolcrates-escape` (tag v0.4.0) writes hidden characters as escapes. It adds one crate and uses only the standard
+  library.
+- `toolmanifest` (tag v0.4.0, no default features) adds the update notice to `board --version`. It adds 12 crates:
+  itself, `serde`, `serde_core`, `serde_derive`, `serde_json`, `syn`, `quote`, `proc-macro2`, `unicode-ident`,
+  `itoa`, `memchr` and `zmij`.
 
 Before you change a rule, add a before/after pair of boards to `tests/fixtures/` and a test in `tests/verbs.rs`. Use
 a made-up board. The fixtures hold no text of a real project. Do not add a configuration file. If a board has a shape
@@ -430,18 +460,26 @@ The tool already handles these cases:
 - **Change a board by verb.** `src/verbs.rs` has `next`, `resume`, `add`, `section`, `section-intro`, `close`,
   `edit`, `move`, `ask`, `asked`, `items` and `append`. Each verb takes the text of a board. It returns the new text
   and a one-line summary, or a refusal that names what it could not decide.
+- **Keep the Resume-here block.** A full `resume` counts the words that it would drop, and refuses more than half.
+  `--prepend` and `--append` add to the block. A one-line `resume` once replaced a block of about 5,000 characters in
+  a board that git did not track.
+- **Check a part of a board.** `--at` and `--flagged` cut the output of a large board to the items that you need.
 - **Start a board.** `init` writes a board that every verb takes.
 - **Commit a board.** `src/main.rs` and `src/ops.rs` make the commit and its subject. Each verb records its op in
   `board-ops` in the git directory. `commit` names that record. A hand edit gets a subject from the diff.
 - **Check a board against git and gh.** `src/check.rs` finds the shas, the pull requests and the branches in each
   open item. It also finds the words that the facts contradict. `src/main.rs` asks git and gh for the facts. The tool has
-  fixed word lists and fixed branch prefixes.
+  fixed word lists and fixed branch prefixes. "not in the ask" was read as a claim about a branch, so "not in" now
+  needs a branch name after it.
 - **Rewrite cited hashes.** `src/remap.rs` reads the `commit-map` of `git filter-repo`.
 - **Refuse a hand edit.** `src/hook.rs` is the Claude Code hook. It has its own small JSON reader, so it needs no
   dependency.
 
 The authors did not build these:
 
+- **An undo of an edit.** `board-ops` holds hashes of the board, not the old text.
+- **Status lines that the tool computes** from git or a deploy.
+- **A guard for `edit --as`, `close --as` or `section-intro`** against a text that drops most of the old words.
 - **A pattern for a lead.** A lead compares plain text only.
 - **A wrap of text.** The tool writes text as given.
 - **A new number for each item of a numbered list** after an insert or a delete.
@@ -463,6 +501,34 @@ The authors did not build these:
 Each test file has one job. `tests/verbs.rs` tests the verbs on made-up boards. `tests/e2e.rs` runs the binary in a
 temporary git repo. `tests/hook.rs` tests the hook. `tests/remap.rs` tests `remap`. `tests/closed_pipe.rs` tests that a
 closed pipe ends the tool without a panic.
+
+## Verified 2026-12-25
+
+The build was 0.16.0. The first run used a copy of a real board in a new git repo. Each `check` run on a real board
+was read-only.
+
+    $ board resume "Monday: check the router."
+    board: refused: this text drops 628 of the 629 words (4008 characters of words) of the Resume-here block at line 9; nothing written
+    $ board resume --prepend "Monday first: the router check."
+    board: edited <board> — resume: prepended Monday first: the router check.
+
+With `--prepend` and `--append`, the only changes in the file were the two new texts.
+
+On the real board, 0.15.1 flagged one item: the words "Not in scope" stood in it. 0.16.0 flags none. A full
+`check --flagged` of that board took 3.3 s. `check --at` with two leads took 0.12 s.
+
+A made-up board with one sha on `origin/dev`:
+
+    - Order screen: a scope question for the owner, not in the ask (<sha>).
+    - Transfers: merged in <sha>, not yet in production, not in production.
+    - Loyalty card: <sha> is not in dev.
+
+0.15.1 flagged all three items. `board check --flagged` of 0.16.0 prints only the third:
+
+    board: check <board> — 3 open items name refs, 1 flagged (facts as of the last git fetch)
+    line 7 "Loyalty card"
+      d3a3a0e9a  on origin/dev
+      ! says "not in" but d3a3a0e9a is on origin/dev
 
 ## Licence
 

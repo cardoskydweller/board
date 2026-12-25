@@ -196,12 +196,12 @@ fn next_writes_note_and_command_literally() {
 #[test]
 fn resume_refuses_a_labelled_block_beside_a_resume_here_heading() {
     let d = "## Resume here\n\nIntro.\n\n- **Resume here:** a. Next: x.\n";
-    let e = resume(d, None, "b", None).err().unwrap();
+    let e = resume(d, None, "b", None, ResumeMode::Full).err().unwrap();
     assert!(e.contains("2 blocks") && e.contains("line 3") && e.contains("line 5"), "{e}");
     // a heading whose paragraph is the labelled block is one block
     let d = "## Resume here\n\n**Resume here (x):** old.\n";
     assert_eq!(
-        resume(d, None, "new.", None).unwrap().text,
+        resume(d, None, "new.", None, ResumeMode::ReplaceAll).unwrap().text,
         "## Resume here\n\n**Resume here (x):** new.\n"
     );
 }
@@ -211,13 +211,59 @@ fn resume_refuses_text_that_carries_its_own_label() {
     // The text carried the label, and the board kept both labels.
     let d = "## Resume here\n\n- **Resume here (2026-10-22, session a):** old.\n";
     for body in ["**Resume here (2026-10-23, session b):** new.", "Resume here: new."] {
-        let e = resume(d, None, body, None).err().unwrap();
+        let e = resume(d, None, body, None, ResumeMode::Full).err().unwrap();
         assert!(e.contains("--since"), "{e}");
     }
     assert_eq!(
-        resume(d, None, "new.", Some("2026-10-23, session b")).unwrap().text,
+        resume(d, None, "new.", Some("2026-10-23, session b"), ResumeMode::ReplaceAll).unwrap().text,
         "## Resume here\n\n- **Resume here (2026-10-23, session b):** new.\n"
     );
+}
+
+const HANDOFF: &str = "## Now\n\n- **Resume here (2026-10-12):** **Parser** merged. Cache next; `docs/plan.md` holds the steps.\n";
+
+#[test]
+fn a_full_resume_that_drops_more_than_half_of_the_words_is_refused_with_the_size() {
+    // Eight words in the block. One new line keeps none of them.
+    let e = resume(HANDOFF, None, "Ship on Monday", None, ResumeMode::Full).err().unwrap();
+    assert!(e.contains("drops 8 of the 8 words (46 characters of words)"), "{e}");
+    assert!(e.contains("line 3") && e.contains("--replace-all") && e.contains("--prepend"), "{e}");
+    let t = resume(HANDOFF, None, "Ship on Monday", None, ResumeMode::ReplaceAll).unwrap().text;
+    assert_eq!(t, "## Now\n\n- **Resume here (2026-10-12):** Ship on Monday\n");
+    // Half of the words stay (marks, punctuation and case do not count), so this is an edit, not a loss.
+    let d = "## Now\n\n- **Resume here:** one two three four.\n";
+    resume(d, None, "ONE, **two**", None, ResumeMode::Full).unwrap();
+    let e = resume(d, None, "one", None, ResumeMode::Full).err().unwrap();
+    assert!(e.contains("drops 3 of the 4 words (12 characters of words)"), "{e}");
+    // A word that the block holds two times needs two in the new text.
+    let e = resume("- **Resume here:** go go go.\n", None, "go", None, ResumeMode::Full).err().unwrap();
+    assert!(e.contains("drops 2 of the 3 words"), "{e}");
+}
+
+#[test]
+fn prepend_and_append_keep_the_block() {
+    let t = resume(HANDOFF, None, "Monday: call the bank.", Some("2026-10-13"), ResumeMode::Prepend).unwrap().text;
+    assert_eq!(
+        t,
+        "## Now\n\n- **Resume here (2026-10-13):** Monday: call the bank. **Parser** merged. Cache next; `docs/plan.md` holds the steps.\n"
+    );
+    let t = resume(HANDOFF, None, "Then the docs.", None, ResumeMode::Append).unwrap().text;
+    assert_eq!(t, HANDOFF.replace("the steps.\n", "the steps. Then the docs.\n"));
+    // A block that starts on the line after its label keeps its lines.
+    let d = "- **Resume here:**\n  Old line one\n  and two.\n";
+    assert_eq!(resume(d, None, "New.", None, ResumeMode::Prepend).unwrap().text, "- **Resume here:** New.\n  Old line one\n  and two.\n");
+    assert_eq!(resume(d, None, "New.", None, ResumeMode::Append).unwrap().text, "- **Resume here:**\n  Old line one\n  and two. New.\n");
+    // The paragraph under a heading has no label.
+    let d = "## Resume here\n\nOld text.\n\n## Open\n";
+    assert_eq!(resume(d, None, "New.", None, ResumeMode::Prepend).unwrap().text, "## Resume here\n\nNew. Old text.\n\n## Open\n");
+    assert_eq!(resume(d, None, "New.", None, ResumeMode::Append).unwrap().text, "## Resume here\n\nOld text. New.\n\n## Open\n");
+}
+
+#[test]
+fn the_first_resume_after_init_is_not_refused() {
+    let new = init("demo", "2026-10-12", &[]).unwrap();
+    let t = resume(&new, None, "Task 1 is done.", None, ResumeMode::Full).unwrap().text;
+    assert!(t.contains("- **Resume here (2026-10-12):** Task 1 is done."), "{t}");
 }
 
 // ---------- close ----------
@@ -342,7 +388,7 @@ fn section_intro_rewrites_the_paragraph_under_a_heading_and_refuses_when_there_i
 fn init_writes_a_board_every_verb_takes() {
     let t = init("demo", "2026-10-20", &["Lessons".to_string()]).unwrap();
     assert!(t.starts_with("# Board\n\nEverything open in demo, in one place."), "{t}");
-    resume(&t, None, "Task 1 is done.", None).unwrap();
+    resume(&t, None, "Task 1 is done.", None, ResumeMode::Full).unwrap();
     let n = NextArgs {
         at: None,
         task: "Task 2",
@@ -648,7 +694,7 @@ fn next_refuses_a_board_without_a_resume_block() {
 #[test]
 fn resume_and_adds_in_a_new_group_and_at_the_top_of_a_section() {
     let body = line_starting(APP_RESUME, "- **Resume here").split_once(":** ").unwrap().1;
-    let mut t = resume(APP, None, body, Some("2026-10-11, after the final review")).unwrap().text;
+    let mut t = resume(APP, None, body, Some("2026-10-11, after the final review"), ResumeMode::ReplaceAll).unwrap().text;
     let start = APP_RESUME.lines().position(|l| l.starts_with("- A job that dead-letters")).unwrap();
     for (k, line) in APP_RESUME.lines().skip(start).take(3).enumerate() {
         let (text, source) = split_source(line);
@@ -665,8 +711,8 @@ fn resume_and_adds_in_a_new_group_and_at_the_top_of_a_section() {
 #[test]
 fn resume_rewrites_the_paragraph_under_a_resume_here_heading() {
     let body = HEADING_AFTER.lines().nth(6).unwrap();
-    assert_eq!(resume(HEADING, None, body, None).unwrap().text, HEADING_AFTER);
-    let e = resume(HEADING, None, body, Some("today")).err().unwrap();
+    assert_eq!(resume(HEADING, None, body, None, ResumeMode::Full).unwrap().text, HEADING_AFTER);
+    let e = resume(HEADING, None, body, Some("today"), ResumeMode::Full).err().unwrap();
     assert!(e.contains("--since"), "{e}");
 }
 

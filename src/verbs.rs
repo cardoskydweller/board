@@ -430,7 +430,54 @@ pub fn next(text: &str, a: &NextArgs) -> Res {
     })
 }
 
-pub fn resume(text: &str, at: Option<&str>, body: &str, since: Option<&str>) -> Res {
+/// What `resume` does with its text.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ResumeMode {
+    /// A full rewrite, refused when it drops more than half of the old block's words.
+    Full,
+    /// `--replace-all`: a full rewrite that drops as much as it likes.
+    ReplaceAll,
+    Prepend,
+    Append,
+}
+
+/// The Resume-here text that `init` writes. It is this tool's own, so the first `resume` may drop it.
+const NEW_BOARD: &str = "The board is new.";
+
+/// The words of a text, without the marks and punctuation around them, lowercased.
+fn words(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty())
+}
+
+/// Refuse a full rewrite that keeps less than half of the words of `old`; each new word keeps one old one.
+fn guard_drop(old: &str, new: &str, line: usize) -> Result<(), String> {
+    let mut have: HashMap<String, usize> = HashMap::new();
+    for w in words(new) {
+        *have.entry(w).or_default() += 1;
+    }
+    let (mut total, mut gone, mut chars) = (0, 0, 0);
+    for w in words(old) {
+        total += 1;
+        match have.get_mut(&w) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => {
+                gone += 1;
+                chars += w.chars().count();
+            }
+        }
+    }
+    if gone * 2 <= total || old.trim() == NEW_BOARD {
+        return Ok(());
+    }
+    Err(format!(
+        "this text drops {gone} of the {total} words ({chars} characters of words) of the Resume-here block at line {}; nothing written\n  add to the block with --prepend or --append, change a phrase with --replace <old> --with <new>, or rewrite it with --replace-all",
+        line + 1
+    ))
+}
+
+pub fn resume(text: &str, at: Option<&str>, body: &str, since: Option<&str>, mode: ResumeMode) -> Res {
     if body.trim().is_empty() {
         return Err("the new Resume-here text is empty".into());
     }
@@ -438,23 +485,52 @@ pub fn resume(text: &str, at: Option<&str>, body: &str, since: Option<&str>) -> 
         return Err("the text starts with its own \"Resume here\" label, and the block keeps its label: pass only the text, and the date with --since".into());
     }
     let mut doc = Doc::parse(text);
-    let block = match resume_at(&doc, at)? {
+    let (start, end, col, cont, label_end) = match resume_at(&doc, at)? {
         ResumeAt::Heading(s, e) => {
             if since.is_some() {
                 return Err("--since needs a \"Resume here\" label; this block is the paragraph under the heading".into());
             }
-            doc.splice(s, e, body.trim().split('\n').map(str::to_string).collect());
-            return Ok(Outcome {
-                text: doc.render(),
-                summary: format!("resume: {}", short(&plain(body), 80)),
-                ..Default::default()
-            });
+            (s, e, 0, 0, None)
         }
-        ResumeAt::Labelled(b) => b,
+        ResumeAt::Labelled(b) => {
+            let s = doc.lines[b.start..b.end].join("\n");
+            (b.start, b.end, b.content_col, b.cont_indent, Some(label_end(&s, b.content_col)?))
+        }
     };
-    let s = doc.lines[block.start..block.end].join("\n");
+    let s = doc.lines[start..end].join("\n");
+    let (label, old) = s.split_at(label_end.unwrap_or(0));
+    let body = indent_continuations(body.trim(), cont).join("\n");
+    if mode == ResumeMode::Full {
+        guard_drop(old, &body, start)?;
+    }
+    let head = if label.is_empty() { body.clone() } else { format!("{label} {body}") };
+    let mut out = match mode {
+        ResumeMode::Full | ResumeMode::ReplaceAll => head,
+        ResumeMode::Prepend => {
+            let gap = if old.is_empty() || old.starts_with([' ', '\n']) { "" } else { " " };
+            format!("{head}{gap}{old}")
+        }
+        ResumeMode::Append => format!("{} {body}", s.trim_end()),
+    };
+    if let Some(since) = since {
+        out = set_since(&out, col, since.trim())?;
+    }
+    doc.splice(start, end, out.split('\n').map(str::to_string).collect());
+    let verb = match mode {
+        ResumeMode::Prepend => "resume: prepended",
+        ResumeMode::Append => "resume: appended",
+        ResumeMode::Full | ResumeMode::ReplaceAll => "resume:",
+    };
+    Ok(Outcome {
+        text: doc.render(),
+        summary: format!("{verb} {}", short(&plain(&body), 80)),
+        ..Default::default()
+    })
+}
+
+/// Byte position just after the `Resume here (…):` label (and its closing `**`) of a block that starts at `col`.
+fn label_end(s: &str, col: usize) -> Result<usize, String> {
     let lower = s.to_ascii_lowercase();
-    let col = block.content_col;
     let p = lower[col..]
         .find("resume here")
         .map(|x| x + col)
@@ -473,17 +549,7 @@ pub fn resume(text: &str, at: Option<&str>, body: &str, since: Option<&str>) -> 
     if b[end..].starts_with(b"**") {
         end += 2;
     }
-    let body = indent_continuations(body.trim(), block.cont_indent).join("\n");
-    let mut out = format!("{} {}", &s[..end], body);
-    if let Some(since) = since {
-        out = set_since(&out, col, since.trim())?;
-    }
-    doc.splice(block.start, block.end, out.split('\n').map(str::to_string).collect());
-    Ok(Outcome {
-        text: doc.render(),
-        summary: format!("resume: {}", short(&plain(&body), 80)),
-        ..Default::default()
-    })
+    Ok(end)
 }
 
 /// `resume --replace <old> --with <new>`: each old phrase must occur exactly once in the block, applied in order.
@@ -560,7 +626,7 @@ fn resume_at(doc: &Doc, at: Option<&str>) -> Result<ResumeAt, String> {
 pub fn init(title: &str, date: &str, sections: &[String]) -> Result<String, String> {
     let mut out = format!(
         "# Board\n\nEverything open in {title}, in one place. An item leaves when it is done; a new one arrives with its source.\n\n\
-         ## Now\n\n- **Resume here ({date}):** The board is new.\n\n\
+         ## Now\n\n- **Resume here ({date}):** {NEW_BOARD}\n\n\
          ## Open\n"
     );
     let mut seen = vec![loose("Board"), loose("Now"), loose("Open")];
