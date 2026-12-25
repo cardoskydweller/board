@@ -402,6 +402,92 @@ fn check_reports_each_ref_and_flags_words_the_facts_contradict() {
 }
 
 #[test]
+fn check_takes_named_items_and_flagged_ones_and_shows_hidden_characters_as_escapes() {
+    let root = tmp("check-at");
+    let (repo, bin, calls) = (root.join("repo"), root.join("bin"), root.join("calls"));
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    init_repo(&repo);
+    let b = "# Board\n\n## Open\n\n- Alpha: PR #11 OPEN.\n- Beta: PR #12 merged, a question not in the ask.\n- Gamma \u{1b}[2J\u{202e} PR #13 OPEN.\n- Delta: no refs here.\n";
+    fs::write(repo.join("docs/board.md"), b).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let gh = format!("#!/bin/sh\necho \"$3\" >> {}\necho '{{\"mergedAt\":\"2026-10-13T18:19:00Z\",\"state\":\"MERGED\"}}'\n", calls.display());
+    fs::write(bin.join("gh"), gh).unwrap();
+    Command::new("chmod").args(["+x", bin.join("gh").to_str().unwrap()]).status().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let check = |args: &[&str]| {
+        let _ = fs::remove_file(&calls);
+        let o = Command::new(env!("CARGO_BIN_EXE_board")).current_dir(&repo).arg("check").args(args).env("PATH", &path).output().unwrap();
+        let asked = fs::read_to_string(&calls).unwrap_or_default();
+        (o.status.code(), String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap(), asked)
+    };
+    // Only the named items, and gh is asked about no other; an item without refs is not silent.
+    let (code, out, err, asked) = check(&["--at", "Delta", "--at=Beta"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("1 open items name refs, 0 flagged"), "{out}");
+    assert!(out.contains("line 6 \"Beta\"\n  #12  MERGED") && out.contains("line 8 \"Delta\"\n  names no sha"), "{out}");
+    assert!(!out.contains("Alpha") && !out.contains("Gamma"), "{out}");
+    assert_eq!(asked, "12\n");
+    // Only the flagged items; "not in the ask" is no flag.
+    let (code, out, _, _) = check(&["--flagged"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("3 open items name refs, 2 flagged"), "{out}");
+    assert!(out.contains("Alpha") && out.contains("Gamma") && !out.contains("Beta") && !out.contains("Delta"), "{out}");
+    // Board text reaches the terminal as escapes, and JSON still decodes to it.
+    assert!(out.contains("\\u{1b}[2J\\u{202e}") && !out.contains(['\u{1b}', '\u{202e}']), "{out:?}");
+    let (_, out, _, _) = check(&["--json", "--at", "Gamma"]);
+    assert!(out.contains("\\u001b[2J\\u202e") && !out.contains(['\u{1b}', '\u{202e}']), "{out:?}");
+    // The other three ways out: a refusal on stderr, the diff of a dry run and the JSON of `items`.
+    let (code, _, err, _) = check(&["--at", "PR #13"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("\\u{1b}[2J\\u{202e}") && !err.contains(['\u{1b}', '\u{202e}']), "{err:?}");
+    let (code, out, err) = board(&repo, &["edit", "Delta", "--append", "More.", "--dry-run"], None);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\\u{1b}[2J\\u{202e}") && !out.contains(['\u{1b}', '\u{202e}']), "{out:?}");
+    let (code, out, err) = board(&repo, &["items", "Open", "--json"], None);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\\u001b[2J\\u202e") && !out.contains(['\u{1b}', '\u{202e}']), "{out:?}");
+    // A lead that names nothing stops the run before any question to gh; `--at` before the verb works too.
+    let (code, _, err, asked) = check(&["--at", "Alpha", "--at", "Omega"]);
+    assert_eq!((code, asked.as_str()), (Some(1), ""), "{err}");
+    assert!(err.contains("no open item starts with \"Omega\""), "{err}");
+    let (code, out, _) = board(&repo, &["--at", "Delta", "check"], None);
+    assert!(code == 0 && out.contains("Delta") && !out.contains("Alpha"), "{out}");
+    let (code, _, err) = board(&repo, &["check", "--flagged", "--wishlist", "w.md"], None);
+    assert_eq!(code, 2, "{err}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_resume_that_drops_the_block_writes_nothing_and_prepend_keeps_it() {
+    let repo = ops_repo_with("resume-guard", BOARD);
+    let path = repo.join("docs/board.md");
+    let (code, out, err) = board(&repo, &["resume", "Monday only."], None);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains("words") && err.contains("--replace-all"), "{err}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), BOARD);
+    ok(&repo, &["resume", "--prepend", "Monday first.", "--commit"]);
+    let t = fs::read_to_string(&path).unwrap();
+    assert!(t.contains("- **Resume here (2026-10-12):** Monday first. Task 1 done. **Next: Task 2**."), "{t}");
+    ok(&repo, &["resume", "--append=Friday last."]);
+    let t = fs::read_to_string(&path).unwrap();
+    assert!(t.contains("Resume from Task 2.* Friday last.\n"), "{t}");
+    for bad in [
+        &["resume", "x", "--prepend", "y"][..],
+        &["resume", "--prepend", "x", "--append", "y"],
+        &["resume", "--append", "x", "--replace-all"],
+        &["resume", "--replace", "a", "--with", "b", "--prepend", "x"],
+        &["edit", "Old finding", "--prepend", "x"],
+    ] {
+        let (code, _, err) = board(&repo, bad, None);
+        assert_eq!(code, 2, "{bad:?}: {err}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), t);
+    ok(&repo, &["resume", "Monday only.", "--replace-all"]);
+    assert!(fs::read_to_string(&path).unwrap().contains("- **Resume here (2026-10-12):** Monday only.\n"));
+    fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
 fn check_tests_branch_claims_against_the_prs_merge_in_its_own_repo() {
     let root = tmp("check-claims");
     let (repo, bin) = (root.join("repo"), root.join("bin"));

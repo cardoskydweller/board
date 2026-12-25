@@ -1,7 +1,7 @@
 //! `board check`: the claims an open item makes (shas, `#N` pull requests, branch names) and the words
 //! that the facts can contradict. Pure text functions; `main.rs` asks git and gh for the facts.
 
-use crate::doc::{Doc, title};
+use crate::doc::{Doc, Found, match_lead, title};
 
 /// Branch prefixes that name a branch in prose (`fix/…`, `sdd/…`); any other `a/b` is a path.
 const BRANCH_PREFIXES: &[&str] = &["fix/", "feat/", "feature/", "hotfix/", "bugfix/", "release/", "chore/", "sdd/"];
@@ -246,6 +246,47 @@ fn says<'a>(text: &str, words: &[&'a str]) -> Option<&'a str> {
     words.iter().copied().find(|w| if *w == "OPEN" { text.contains(w) } else { low.contains(w) })
 }
 
+/// Chain branches and the remote, the names that make "not in" or "not on" a claim about a branch.
+const CHAIN_NAMES: &[&str] = &["dev", "qa", "preprod", "master", "main", "origin"];
+
+/// "not in" or "not on" followed by a branch: a chain name, `origin/…`, a branch prefix or the default branch.
+/// "not in the ask" and "not yet in production" claim nothing about a branch.
+fn not_in_a_branch(text: &str, default: &str) -> Option<&'static str> {
+    let low = text.to_ascii_lowercase();
+    let default = default.strip_prefix("origin/").unwrap_or(default).to_ascii_lowercase();
+    ["not in", "not on"].into_iter().find(|w| {
+        word_at(&low, w).into_iter().any(|i| {
+            let rest = low[i + w.len()..].trim_start_matches([' ', '`', '*', '_', '"', '[']);
+            let name = rest.split(|c: char| !(c.is_ascii_alphanumeric() || "-_./".contains(c))).next().unwrap_or("");
+            let name = name.trim_end_matches(['.', '/', '_']);
+            // The first part of `origin/fix/a` or `dev/qa` is a chain name.
+            CHAIN_NAMES.contains(&name.split('/').next().unwrap_or(""))
+                || name == default
+                || BRANCH_PREFIXES.iter().any(|p| name.len() > p.len() && name.starts_with(p))
+        })
+    })
+}
+
+/// The open items that start with each of `leads` (`check --at`), in board order; a lead that names no open item or
+/// several is refused before anything is asked of git or gh.
+pub fn select(open: Vec<Open>, leads: &[&str]) -> Result<Vec<Open>, String> {
+    let texts: Vec<String> = open.iter().map(|o| o.text.clone()).collect();
+    let list = |ks: &[usize]| ks.iter().map(|&k| format!("  line {}: {}", open[k].line, open[k].title)).collect::<Vec<_>>().join("\n");
+    let mut keep = vec![false; open.len()];
+    for lead in leads {
+        if lead.trim().is_empty() {
+            return Err("--at is empty".into());
+        }
+        match match_lead(&texts, lead) {
+            Found::One(k) => keep[k] = true,
+            Found::Many(ks) => return Err(format!("{} open items start with {lead:?}; give more of it:\n{}", ks.len(), list(&ks))),
+            Found::None(ks) if ks.is_empty() => return Err(format!("no open item starts with {lead:?}")),
+            Found::None(ks) => return Err(format!("no open item starts with {lead:?}; these contain it:\n{}", list(&ks))),
+        }
+    }
+    Ok(open.into_iter().zip(keep).filter_map(|(o, k)| k.then_some(o)).collect())
+}
+
 /// The item's words that its facts contradict: a "maybe stale" hint, judged by a reader.
 pub fn contradictions(text: &str, f: &Facts) -> Vec<String> {
     let mut out = Vec::new();
@@ -258,12 +299,12 @@ pub fn contradictions(text: &str, f: &Facts) -> Vec<String> {
     if let (Some(w), Some(pr)) = (says(text, &["OPEN", "awaiting", "waiting for review", "not merged", "unmerged"]), merged.first()) {
         out.push(format!("says \"{w}\" but {pr} is MERGED"));
     }
-    if let Some(w) = says(text, &["not in ", "not on "]) {
+    if let Some(w) = not_in_a_branch(text, &f.default) {
         let on_default = f.shas.iter().find(|(_, on)| on.as_ref().is_some_and(|b| b.contains(&f.default)));
         if let Some((sha, _)) = on_default {
-            out.push(format!("says \"{}\" but {sha} is on {}", w.trim(), f.default));
+            out.push(format!("says \"{w}\" but {sha} is on {}", f.default));
         } else if let Some(pr) = merged.first() {
-            out.push(format!("says \"{}\" but {pr} is MERGED", w.trim()));
+            out.push(format!("says \"{w}\" but {pr} is MERGED"));
         }
     }
     if let Some(w) = says(text, &["not pushed", "unpushed"]) {
@@ -386,6 +427,44 @@ mod tests {
         assert_eq!(contradictions("abc1234 is not in main", &f), ["says \"not in\" but abc1234 is on origin/main"]);
         assert_eq!(contradictions("fix/a NOT pushed", &f), ["says \"not pushed\" but branch fix/a is on origin"]);
         assert!(contradictions("Open question, merged in abc1234", &f).is_empty());
+    }
+
+    #[test]
+    fn not_in_is_a_claim_only_before_a_branch_name() {
+        let f = facts();
+        for t in [
+            "a question for the owner, not in the ask (abc1234)",
+            "built in abc1234, not yet in production and not in production",
+            "abc1234 is not on the device; not in development, not in mainline",
+            "abc1234: not in scope, cannot on main",
+        ] {
+            assert!(contradictions(t, &f).is_empty(), "{t}");
+        }
+        for t in [
+            "abc1234 not in dev", "abc1234 not on QA.", "abc1234 not in `preprod`", "abc1234 not in **master**",
+            "abc1234 not on origin/fix/a", "abc1234 not on origin", "abc1234 not in fix/a", "abc1234 is not in the ask, not in main",
+            "abc1234 not in dev/qa", "abc1234 not in \"main\"", "abc1234 not in [main](x)",
+        ] {
+            assert_eq!(contradictions(t, &f).len(), 1, "{t}");
+        }
+        // The default branch of the repo is a chain name too.
+        let mut f = facts();
+        f.default = "origin/trunk".into();
+        f.shas = vec![("abc1234".into(), Some(vec!["origin/trunk".into()]))];
+        assert_eq!(contradictions("abc1234 not in trunk", &f), ["says \"not in\" but abc1234 is on origin/trunk"]);
+    }
+
+    #[test]
+    fn select_takes_the_named_open_items_in_board_order() {
+        let board = "## Open\n\n- [ ] Alpha one. See abc1234.\n- [ ] Beta two.\n- [x] Gamma closed.\n- [ ] Beta three.\n";
+        let lines = |leads: &[&str]| select(open_items(board), leads).map(|v| v.iter().map(|o| o.line).collect::<Vec<_>>());
+        assert_eq!(lines(&["Beta three", "Alpha"]).unwrap(), [3, 6]);
+        assert_eq!(lines(&["Alpha", "Alpha one"]).unwrap(), [3]);
+        let e = lines(&["Beta"]).unwrap_err();
+        assert!(e.contains("2 open items") && e.contains("line 4") && e.contains("line 6"), "{e}");
+        assert!(lines(&["Gamma"]).unwrap_err().contains("no open item"));
+        assert!(lines(&["two"]).unwrap_err().contains("line 4"));
+        assert!(lines(&[" "]).unwrap_err().contains("empty"));
     }
 
     #[test]

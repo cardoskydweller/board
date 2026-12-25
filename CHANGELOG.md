@@ -2,6 +2,20 @@
 
 What changed in each version, and why.
 
+## 0.16.0 — 2026-12-25
+
+**A change to a full `resume`.** When `resume "<text>"` drops more than half of the words of the old block, the tool
+changes nothing and exits 1. Pass `--replace-all` to rewrite the block. A script that rewrites the block needs
+this flag.
+
+- **`resume --prepend` and `--append`** add text to the Resume-here block and keep the old text.
+- **`check --at "<lead>"`** (repeatable) checks only the named items. **`check --flagged`** prints only the items with
+  a `!` line.
+- **The "not in" rule of `check`** fires only when a branch name follows. "not in the ask" gives no flag.
+- **Hidden characters.** The tool writes each one in its output as an escape.
+- **`--version`** says when a newer release exists.
+- **Dependencies.** The tool now has two: `toolcrates-escape` and `toolmanifest`.
+
 ## 0.15.1 — 2026-12-03
 
 The code is the same as 0.15.0. This is the first release whose binaries come only from the public release workflow, with an attestation for each file.

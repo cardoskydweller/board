@@ -2,8 +2,9 @@ use board::check::{self, Facts, PrState, js};
 use board::diff;
 use board::doc;
 use board::ops::{self, Op};
-use board::verbs::{self, AddArgs, AskedArgs, CloseArgs, EditOp, NextArgs, Outcome, SectionArgs, SectionAt, Where};
+use board::verbs::{self, AddArgs, AskedArgs, CloseArgs, EditOp, NextArgs, Outcome, ResumeMode, SectionArgs, SectionAt, Where};
 use std::collections::{HashMap, HashSet};
+use toolcrates_escape as escape;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,11 @@ const USAGE: &str = "board — edit a project board (docs/board.md) by verb, lit
 
   board init [--title \"<project>\"] [--section \"<heading>\"]...  write docs/board.md (## Now, ## Open, then each --section, empty) at the git top (or here); refuses if one exists
   board next \"<task>\" --command \"<first command>\" [--note \"<what closed>\"] [--since \"<when>\"] [--at \"<lead>\"]
-  board resume \"<new Resume-here text>\" [--since \"<when>\"] [--at \"<lead>\"]
+  board resume \"<new Resume-here text>\" [--since \"<when>\"] [--at \"<lead>\"] [--replace-all]
+                                                  refused when it drops more than half of the old block's words,
+                                                  unless --replace-all
+  board resume (--prepend | --append) \"<text>\" [--since \"<when>\"] [--at \"<lead>\"]
+                                                  put text before or after the block's text, keeping it
   board resume --replace \"<old>\" --with \"<new>\" [--replace … --with …] [--at \"<lead>\"]
                                                   change phrases of the block; each old one must occur exactly once
   board add \"<text>\" --source \"<task/review>\" (--section <heading> [--first] | --before <lead> | --after <lead>) [--group]
@@ -35,10 +40,11 @@ const USAGE: &str = "board — edit a project board (docs/board.md) by verb, lit
   board asked <number|lead|question id> --ruling N [--answer \"<…>\"] [--how \"<phrase>\"] [--title \"<struck text>\"]
   board commit [-m \"<message>\"]                   the board (and each --beside file); trailer from $BOARD_TRAILER, else git config board.trailer; refuses outside git
   board where                                     which board would be edited, and its tree's state
-  board check [--json] [--repo <words>=<owner/repo>]...
+  board check [--at \"<lead>\"]... [--flagged] [--json] [--repo <words>=<owner/repo>]...
                                                   each open item's shas, #PRs and branches against git and gh; a #N whose
                                                   sentence names <words> before it is that repo's; \"merged into dev\",
-                                                  \"not in qa\", \"in dev, qa and preprod\": the PR's merge against the branch
+                                                  \"not in qa\", \"in dev, qa and preprod\": the PR's merge against the branch;
+                                                  --at only the items that start with <lead>, --flagged only those with a !
   board check --wishlist <file> [--repos <dir>]   each heading not marked BUILT: its tool repo's commits since its date
   board hook                                      Claude Code PreToolUse hook (payload on stdin): exit 2 refuses an Edit,
                                                   Write, MultiEdit or NotebookEdit of a board and names the verb to use;
@@ -55,9 +61,9 @@ Inside git, an edit checks no other file: the board and the --beside files can b
 commit stages and commits only the board and the --beside files (a decision record that another tool just wrote).
 Exit 0 done, 1 refused or nothing to commit, 2 usage.";
 
-const BOOL_FLAGS: &[&str] = &["dry-run", "first", "group", "delete", "json", "stdin", "count", "commit"];
+const BOOL_FLAGS: &[&str] = &["dry-run", "first", "group", "delete", "json", "stdin", "count", "commit", "replace-all", "flagged"];
 const VALUE_OPTS: &[&str] = &[
-    "file", "command", "note", "since", "at", "source", "section", "before", "after", "why", "as", "append", "when",
+    "file", "command", "note", "since", "at", "source", "section", "before", "after", "why", "as", "append", "prepend", "when",
     "ruling", "answer", "how", "title", "message", "intro", "wishlist", "repos", "prefix", "skip", "commit-map", "from", "to",
 ];
 /// Options that may be given more than once; every verb takes them.
@@ -156,7 +162,7 @@ fn parse(argv: Vec<String>) -> Result<Args, Fail> {
                 return Err(Fail::Usage(format!("--{key} takes no value")));
             }
             a.flags.insert(key);
-        } else if MULTI_OPTS.contains(&key.as_str()) || (key == "section" && a.verb == "init") {
+        } else if MULTI_OPTS.contains(&key.as_str()) || (key == "section" && a.verb == "init") || (key == "at" && a.verb == "check") {
             let v = match inline {
                 Some(v) => v,
                 None => it.next().ok_or_else(|| Fail::Usage(format!("--{key} needs a value")))?,
@@ -175,6 +181,17 @@ fn parse(argv: Vec<String>) -> Result<Args, Fail> {
         }
     }
     Ok(a)
+}
+
+// ---------- output ----------
+
+// Board text, git and gh answers and paths are not ours: each hidden character is shown as an escape. JSON goes
+// through `escape::json` instead, so that it still decodes to the same value.
+macro_rules! say {
+    ($($t:tt)*) => { println!("{}", escape::lines(&format!($($t)*))) };
+}
+macro_rules! complain {
+    ($($t:tt)*) => { eprintln!("{}", escape::lines(&format!($($t)*))) };
 }
 
 // ---------- discovery and git ----------
@@ -379,7 +396,7 @@ fn record(t: &Tree, before: &str, after: &str, ops: &[Op]) {
         f.write_all(ops::lines(before, after, ops).as_bytes()).map_err(|e| format!("{}: {e}", p.display()))
     };
     if let Err(e) = put() {
-        eprintln!("board: the ops were not recorded ({e}); board commit will summarize the diff");
+        complain!("board: the ops were not recorded ({e}); board commit will summarize the diff");
     }
 }
 
@@ -489,16 +506,16 @@ fn run_edit_ops(a: &Args, mut ops: Vec<Op>, f: impl FnOnce(&str) -> verbs::Res) 
         op.1 = n;
     }
     if new == old {
-        println!("board: no change to {} ({summary})", path.display());
+        say!("board: no change to {} ({summary})", path.display());
         return Ok(());
     }
     if a.flag("dry-run") {
-        println!("board: dry run, {} not changed — {summary}", path.display());
-        print!("{}", diff::unified(&old, &new, path.to_string_lossy().trim_start_matches('/')));
+        say!("board: dry run, {} not changed — {summary}", path.display());
+        print!("{}", escape::lines(&diff::unified(&old, &new, path.to_string_lossy().trim_start_matches('/'))));
         return Ok(());
     }
     write_atomic(&path, &old, &new)?;
-    println!("board: edited {} — {summary}", path.display());
+    say!("board: edited {} — {summary}", path.display());
     if let Some(t) = &tree {
         record(t, &old, &new, &ops);
     }
@@ -614,14 +631,14 @@ fn commit(a: &Args, path: &Path, t: &Tree) -> Result<(), Fail> {
     } else {
         format!(" with {}", beside.join(", "))
     };
-    println!(
+    say!(
         "board: committed {} {}{with} — {}",
         sha.trim(),
         path.display(),
         msg.lines().next().unwrap_or("")
     );
     if trailer.trim().is_empty() {
-        eprintln!("board: committed without a trailer (BOARD_TRAILER unset, no git config board.trailer)");
+        complain!("board: committed without a trailer (BOARD_TRAILER unset, no git config board.trailer)");
     }
     Ok(())
 }
@@ -646,15 +663,15 @@ fn cmd_init(a: &Args) -> Result<(), Fail> {
     };
     let text = verbs::init(&title, &today(), a.all("section"))?;
     if a.flag("dry-run") {
-        println!("board: dry run, {} not written", path.display());
-        print!("{text}");
+        say!("board: dry run, {} not written", path.display());
+        print!("{}", escape::lines(&text));
         return Ok(());
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
-    println!("board: wrote {}", path.display());
+    say!("board: wrote {}", path.display());
     if let Some(t) = canon(&path).ok().and_then(|p| tree_of(&p)) {
         record(&t, "", &text, &[("init".to_string(), title)]);
     }
@@ -667,7 +684,7 @@ fn cmd_where(a: &Args) -> Result<(), Fail> {
     let tree = tree_of(&path);
     let beside = beside_rels(a, tree.as_ref())?;
     match tree {
-        None => println!("{}\n  not in git: edits are written in place; board commit refuses", path.display()),
+        None => say!("{}\n  not in git: edits are written in place; board commit refuses", path.display()),
         Some(t) => {
             let d = dirty_others(&t, &beside)?;
             let state = if d.is_empty() {
@@ -675,7 +692,7 @@ fn cmd_where(a: &Args) -> Result<(), Fail> {
             } else {
                 format!("{} other uncommitted paths, not checked: edits allowed", d.len())
             };
-            println!("{}\n  git tree {}: {state}", path.display(), t.top.display());
+            say!("{}\n  git tree {}: {state}", path.display(), t.top.display());
         }
     }
     Ok(())
@@ -773,8 +790,13 @@ fn on_branch(top: &Path, repo: &str, branch: &str, sha: &str) -> Result<Option<b
 }
 
 fn cmd_check(a: &Args) -> Result<(), Fail> {
-    a.allow(&["json", "wishlist", "repos", "repo"])?;
+    a.allow(&["json", "wishlist", "repos", "repo", "at", "flagged"])?;
+    // `--at` before the verb is one option, after it a list.
+    let at: Vec<&str> = a.opt("at").into_iter().chain(a.all("at").iter().map(String::as_str)).collect();
     if let Some(w) = a.opt("wishlist") {
+        if !at.is_empty() || a.flag("flagged") {
+            return Err(Fail::Usage("board check: --at and --flagged check a board, not a wishlist".into()));
+        }
         return check_wishlist(a, w);
     }
     if a.opt("repos").is_some() {
@@ -790,13 +812,19 @@ fn cmd_check(a: &Args) -> Result<(), Fail> {
     let mut json = Vec::new();
     let mut text = Vec::new();
     let (mut items, mut flagged) = (0, 0);
-    for o in check::open_items(&read(&path)?) {
+    let mut open = check::open_items(&read(&path)?);
+    if !at.is_empty() {
+        open = check::select(open, &at).map_err(|e| Fail::Refused(format!("{e}\n  board: {}", path.display())))?;
+    }
+    for o in open {
         let mut r = check::refs(&o.text, &aliases);
         r.shas.retain(|s| in_clone(&t.top, s) || !is_session_id(s));
-        if r == check::Refs::default() {
+        // A named item is printed even without refs, so that no `--at` goes silent.
+        let bare = r == check::Refs::default();
+        if bare && at.is_empty() {
             continue;
         }
-        items += 1;
+        items += usize::from(!bare);
         let f = facts(&t.top, &r, &default);
         // (index into f.prs, branch, whether its merge is on the branch)
         let mut tested: Vec<(usize, String, Result<bool, String>)> = Vec::new();
@@ -826,7 +854,13 @@ fn cmd_check(a: &Args) -> Result<(), Fail> {
         let mut flags = check::contradictions(&check::blank(&o.text, &spans), &f);
         flags.extend(claim_flags);
         flagged += usize::from(!flags.is_empty());
+        if a.flag("flagged") && flags.is_empty() {
+            continue;
+        }
         let mut lines = vec![format!("line {} \"{}\"", o.line, o.title)];
+        if bare {
+            lines.push("  names no sha, #PR or branch".into());
+        }
         let mut js_shas = Vec::new();
         for (s, on) in &f.shas {
             lines.push(match on {
@@ -893,14 +927,14 @@ fn cmd_check(a: &Args) -> Result<(), Fail> {
         ));
     }
     if a.flag("json") {
-        println!("[{}]", json.join(",\n"));
+        println!("{}", escape::json(&format!("[{}]", json.join(",\n"))));
     } else {
-        println!(
+        say!(
             "board: check {} — {items} open items name refs, {flagged} flagged (facts as of the last git fetch)",
             path.display()
         );
         for x in text {
-            println!("{x}");
+            say!("{x}");
         }
     }
     Ok(())
@@ -954,9 +988,9 @@ fn check_wishlist(a: &Args, wishlist: &str) -> Result<(), Fail> {
         text.push(lines.join("\n"));
     }
     if a.flag("json") {
-        println!("[{}]", json.join(",\n"));
+        println!("{}", escape::json(&format!("[{}]", json.join(",\n"))));
     } else {
-        println!("{}", text.join("\n"));
+        say!("{}", text.join("\n"));
     }
     Ok(())
 }
@@ -964,9 +998,9 @@ fn check_wishlist(a: &Args, wishlist: &str) -> Result<(), Fail> {
 fn list_triggers(a: &Args) -> Result<(), Fail> {
     let path = discover(a.opt("file"))?;
     let ts = verbs::open_triggers(&read(&path)?)?;
-    println!("board: {} open triggers in {}", ts.len(), path.display());
+    say!("board: {} open triggers in {}", ts.len(), path.display());
     for (k, t) in ts.iter().enumerate() {
-        println!("  {}. {t}", k + 1);
+        say!("  {}. {t}", k + 1);
     }
     Ok(())
 }
@@ -1000,9 +1034,19 @@ fn dispatch(a: &Args) -> Result<(), Fail> {
                 let pairs: Vec<(&str, &str)> = olds.iter().map(String::as_str).zip(news.iter().map(String::as_str)).collect();
                 return run_edit(a, |t| verbs::resume_replace(t, a.opt("at"), &pairs));
             }
-            a.allow(&["since", "at", "commit", "message"])?;
-            let body = a.one_pos("new Resume-here text")?;
-            run_edit(a, |t| verbs::resume(t, a.opt("at"), body, a.opt("since")))
+            a.allow(&["since", "at", "commit", "message", "prepend", "append", "replace-all"])?;
+            let all = a.flag("replace-all");
+            let (body, mode) = match (a.pos.is_empty(), a.opt("prepend"), a.opt("append")) {
+                (true, Some(x), None) if !all => (x, ResumeMode::Prepend),
+                (true, None, Some(x)) if !all => (x, ResumeMode::Append),
+                (_, None, None) => (a.one_pos("new Resume-here text")?, if all { ResumeMode::ReplaceAll } else { ResumeMode::Full }),
+                _ => {
+                    return Err(Fail::Usage(
+                        "board resume: one of <text> [--replace-all], --prepend <text>, --append <text>, or --replace with --with".into(),
+                    ));
+                }
+            };
+            run_edit(a, |t| verbs::resume(t, a.opt("at"), body, a.opt("since"), mode))
         }
         "add" => {
             a.allow(&["source", "section", "before", "after", "first", "group", "stdin", "prefix", "skip", "commit", "message"])?;
@@ -1101,17 +1145,17 @@ fn dispatch(a: &Args) -> Result<(), Fail> {
             let path = discover(a.opt("file"))?;
             let its = verbs::items(&read(&path)?, heading).map_err(|e| Fail::Refused(format!("{e}\n  board: {}", path.display())))?;
             if a.flag("count") {
-                println!("{}", its.len());
+                say!("{}", its.len());
             } else if a.flag("json") {
                 let rows: Vec<String> = its
                     .iter()
                     .enumerate()
                     .map(|(k, r)| format!("{{\"n\":{},\"line\":{},\"text\":{},\"raw\":{}}}", k + 1, r.line, js(&r.text), js(&r.raw)))
                     .collect();
-                println!("[{}]", rows.join(","));
+                println!("{}", escape::json(&format!("[{}]", rows.join(","))));
             } else {
                 for (k, r) in its.iter().enumerate() {
-                    println!("{}\t{}", k + 1, r.text);
+                    say!("{}\t{}", k + 1, r.text);
                 }
             }
             Ok(())
@@ -1186,7 +1230,7 @@ fn dispatch(a: &Args) -> Result<(), Fail> {
         "where" => cmd_where(a),
         "check" => cmd_check(a),
         "help" => {
-            println!("{USAGE}");
+            say!("{USAGE}");
             Ok(())
         }
         "" => Err(Fail::Usage("no verb given".into())),
@@ -1204,7 +1248,7 @@ fn cmd_hook() -> ExitCode {
     }
     match board::hook::verdict(&input) {
         Some(reason) => {
-            eprintln!("{reason}");
+            complain!("{reason}");
             ExitCode::from(2)
         }
         None => ExitCode::SUCCESS,
@@ -1225,13 +1269,14 @@ fn main() -> ExitCode {
     let a = match parse(std::env::args().skip(1).collect()) {
         Ok(a) => a,
         Err(Fail::Usage(m)) | Err(Fail::Refused(m)) => {
-            eprintln!("board: {m}\n\n{USAGE}");
+            complain!("board: {m}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     if a.flag("version") {
-        println!(
-            "board {} ({}, built {})",
+        let notice = toolmanifest::notice("board", env!("CARGO_PKG_VERSION")).map_or(String::new(), |n| format!(" ({n})"));
+        say!(
+            "board {} ({}, built {}){notice}",
             env!("CARGO_PKG_VERSION"),
             option_env!("BOARD_BUILD_SHA").unwrap_or("unknown sha"),
             option_env!("BOARD_BUILD_DATE").unwrap_or("unknown date")
@@ -1239,17 +1284,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if a.flag("help") {
-        println!("{USAGE}");
+        say!("{USAGE}");
         return ExitCode::SUCCESS;
     }
     match dispatch(&a) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fail::Usage(m)) => {
-            eprintln!("board: {m}\n(board help for usage)");
+            complain!("board: {m}\n(board help for usage)");
             ExitCode::from(2)
         }
         Err(Fail::Refused(m)) => {
-            eprintln!("board: refused: {m}");
+            complain!("board: refused: {m}");
             ExitCode::from(1)
         }
     }

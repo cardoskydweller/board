@@ -149,7 +149,7 @@ because a verb without --file edits the board of the current directory: \
 `board add \"<text>\" --source \"<src>\" --section \"<heading>\" {f}` adds an item, \
 `board close \"<lead>\" {f}` closes one, \
 `board edit \"<lead>\" --replace \"<old>\" --with \"<new>\" {f}` changes one, \
-`board resume \"<text>\" {f}` rewrites the Resume-here block, \
+`board resume --prepend \"<text>\" {f}` (or `--append`) adds to the Resume-here block and `board resume \"<text>\" {f}` rewrites it, \
 `board section \"<heading>\" --after \"<lead>\" {f}` adds a heading; then `board commit {f}`. {OPT_OUT}"
     )
 }
